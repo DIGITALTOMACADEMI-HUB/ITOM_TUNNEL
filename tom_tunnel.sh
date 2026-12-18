@@ -907,6 +907,8 @@ esperar_descargas
 ui_info "Installing the stable Xray Core version compatible with Hiddify"
 XRAY_VER="v26.3.27"
 cat <<'EOF_XRAY_INSTALLER' > /usr/local/sbin/xray-install-version
+#!/usr/bin/env bash
+set -e
 set -o pipefail
 umask 077
 version="${1:?Usage: xray-install-version VERSION}"
@@ -930,17 +932,19 @@ if [ "$desde_cache" -eq 0 ]; then
 wget -qO "$tmp_dir/xray.zip" "$base_url" 2>/dev/null || { echo "Xray download failed." >&2; exit 1; }
 wget -qO "$tmp_dir/xray.zip.dgst" "$base_url.dgst" 2>/dev/null || { echo "Xray digest download failed." >&2; exit 1; }
 fi
-expected=$(awk -F'= *' 'toupper($1) == "SHA2-256" {print tolower($2); exit}' "$tmp_dir/xray.zip.dgst")
+expected=$(awk -F'= *' 'toupper($1) ~ /SHA2-256/ {gsub(/[[:space:]]/, "", $2); print tolower($2); exit}' "$tmp_dir/xray.zip.dgst")
 actual=$(sha256sum "$tmp_dir/xray.zip" | awk '{print tolower($1)}')
-if [ -z "$expected" ] || [ "$current" != "$expected" ]; then
+if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
 [ "$desde_cache" -eq 1 ] || { echo "Xray SHA-256 verification failed." >&2; exit 1; }
 rm -f "$cache_dir/xray-${version}.zip" "$cache_dir/xray-${version}.zip.dgst" 2>/dev/null
 wget -qO "$tmp_dir/xray.zip" "$base_url" 2>/dev/null || { echo "Xray download failed." >&2; exit 1; }
 wget -qO "$tmp_dir/xray.zip.dgst" "$base_url.dgst" 2>/dev/null || { echo "Xray digest download failed." >&2; exit 1; }
-expected=$(awk -F'= *' 'toupper($1) == "SHA2-256" {print tolower($2); exit}' "$tmp_dir/xray.zip.dgst")
+expected=$(awk -F'= *' 'toupper($1) ~ /SHA2-256/ {gsub(/[[:space:]]/, "", $2); print tolower($2); exit}' "$tmp_dir/xray.zip.dgst")
 actual=$(sha256sum "$tmp_dir/xray.zip" | awk '{print tolower($1)}')
-[ -n "$expected" ] && [ "$current" = "$expected" ] || { echo "Xray SHA-256 verification failed." >&2; exit 1; }
+[ -n "$expected" ] && [ "$actual" = "$expected" ] || { echo "Xray SHA-256 verification failed after fresh download." >&2; exit 1; }
 fi
+unzip -tq "$tmp_dir/xray.zip" >/dev/null 2>&1 || { echo "Downloaded Xray archive is invalid." >&2; exit 1; }
+mkdir -p "$tmp_dir/unpacked"
 unzip -q "$tmp_dir/xray.zip" -d "$tmp_dir/unpacked" 2>/dev/null || exit 1
 [ -f "$tmp_dir/unpacked/xray" ] || { echo "Xray binary missing from archive." >&2; exit 1; }
 chmod 755 "$tmp_dir/unpacked/xray" > /dev/null 2>&1
