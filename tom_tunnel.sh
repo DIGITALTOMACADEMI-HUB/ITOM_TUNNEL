@@ -428,61 +428,87 @@ return 0
 # Services that were active before the HTTP-01 challenge are restored afterwards.
 TOM_STOPPED_80_UNITS=()
 tom_stop_80_unit() {
-local unit="$1"
-if systemctl is-active --quiet "$unit" 2>/dev/null; then
-  systemctl stop "$unit" >/dev/null 2>&1 || true
-  TOM_STOPPED_80_UNITS+=("$unit")
-fi
+  local unit="$1"
+  [ -n "$unit" ] || return 0
+  # Only stop an exact systemd service that is currently active.
+  if systemctl is-active --quiet "$unit" 2>/dev/null; then
+    systemctl stop "$unit" >/dev/null 2>&1 || return 1
+    TOM_STOPPED_80_UNITS+=("$unit")
+  fi
+  return 0
 }
 tom_port_80_listeners() {
-command -v ss >/dev/null 2>&1 || return 2
-ss -H -lntp 'sport = :80' 2>/dev/null
+  command -v ss >/dev/null 2>&1 || return 2
+  ss -H -lntp 'sport = :80' 2>/dev/null
+}
+tom_service_from_pid() {
+  local pid="$1" cgroup unit status first_line
+  # Prefer the process cgroup: it identifies custom units such as python-web.service.
+  cgroup="$(cat "/proc/$pid/cgroup" 2>/dev/null || true)"
+  unit="$(printf '%s\n' "$cgroup" | grep -oE '[^/]+\.service' | tail -n 1)"
+  if [ -n "$unit" ]; then
+    printf '%s' "$unit"
+    return 0
+  fi
+  # Fallback for systemd versions that can map a PID to its owning unit.
+  status="$(systemctl status "$pid" --no-pager --full 2>/dev/null || true)"
+  first_line="$(printf '%s\n' "$status" | head -n 1)"
+  unit="$(printf '%s\n' "$first_line" | grep -oE '[A-Za-z0-9_.@:-]+\.service' | head -n 1)"
+  [ -n "$unit" ] && printf '%s' "$unit"
 }
 liberar_puerto_80() {
-local unit pid status first_line owner found=0
-TOM_STOPPED_80_UNITS=()
-# Stop common web/proxy services only when they are currently active.
-for unit in haproxy nginx xray sslh apache2 apache httpd lighttpd caddy openresty lsws h2o; do
-  tom_stop_80_unit "$unit"
-done
-while IFS= read -r unit; do
-  [ -n "$unit" ] && tom_stop_80_unit "$unit"
-done < <(systemctl list-units --no-legend --state=running 'ws-proxy@*.service' 2>/dev/null | awk '{print $1}')
-sleep 1
-# If another systemd service owns port 80, stop that exact service, not every process.
-if command -v ss >/dev/null 2>&1; then
+  local unit pid cmdline unresolved=0
+  TOM_STOPPED_80_UNITS=()
+
+  # Stop common web/proxy services only if they were active before this step.
+  for unit in haproxy nginx xray sslh apache2 apache httpd lighttpd caddy openresty lsws h2o; do
+    tom_stop_80_unit "$unit"
+  done
+  while IFS= read -r unit; do
+    [ -n "$unit" ] && tom_stop_80_unit "$unit"
+  done < <(systemctl list-units --no-legend --state=running 'ws-proxy@*.service' 2>/dev/null | awk '{print $1}')
+
+  sleep 1
+  if ! command -v ss >/dev/null 2>&1; then
+    ui_error "The 'ss' command is unavailable; cannot verify TCP port 80."
+    return 1
+  fi
+
+  # Resolve every remaining listener PID to its exact systemd unit.
   while IFS= read -r pid; do
     [ -n "$pid" ] || continue
-    status="$(systemctl status "$pid" --no-pager --full 2>/dev/null || true)"
-    first_line="$(printf '%s\n' "$status" | head -n 1)"
-    owner="$(printf '%s\n' "$first_line" | sed -nE 's/^[^[:alnum:]]*([A-Za-z0-9_.@:-]+\.service).*/\1/p')"
-    case "$owner" in
-      nginx.service|apache2.service|apache.service|httpd.service|lighttpd.service|caddy.service|haproxy.service|openresty.service|lsws.service|h2o.service|sslh.service|xray.service|ws-proxy@*.service)
-        tom_stop_80_unit "$owner"
-        ;;
-    esac
+    unit="$(tom_service_from_pid "$pid")"
+    if [ -n "$unit" ]; then
+      if ! tom_stop_80_unit "$unit"; then
+        ui_aviso "Could not stop the service owning port 80: $unit"
+      fi
+    else
+      unresolved=1
+      cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+      ui_error "Port 80 listener PID $pid is not managed by a detected systemd service."
+      ui_info "Executable: $(readlink -f "/proc/$pid/exe" 2>/dev/null || echo unknown)"
+      ui_info "Command: ${cmdline:-unavailable}"
+      ui_info "Review this process before stopping it; TOM_TUNNEL will not kill an unidentified process."
+    fi
   done < <(tom_port_80_listeners | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
-fi
-sleep 1
-if ! command -v ss >/dev/null 2>&1; then
-  ui_error "The 'ss' command is unavailable; cannot verify whether TCP port 80 is free."
-  return 1
-fi
-if tom_port_80_listeners | grep -q .; then
-  ui_error "TCP port 80 is still occupied. Current listener details:"
-  tom_port_80_listeners | while IFS= read -r line; do ui_error "$line"; done
-  ui_info "Stop the remaining process/service shown above, then run the installer again."
-  return 1
-fi
-ui_ok "TCP port 80 is available for the Let's Encrypt challenge."
-return 0
+
+  sleep 1
+  if tom_port_80_listeners | grep -q .; then
+    ui_error "TCP port 80 is still occupied. Current listener details:"
+    tom_port_80_listeners | while IFS= read -r line; do ui_error "$line"; done
+    [ "$unresolved" -eq 1 ] && ui_info "Stop the identified application safely, then run the installer again."
+    return 1
+  fi
+
+  ui_ok "TCP port 80 is available for the Let's Encrypt challenge."
+  return 0
 }
 restaurar_servicios_80() {
-local unit
-for unit in "${TOM_STOPPED_80_UNITS[@]}"; do
-  systemctl start "$unit" >/dev/null 2>&1 || ui_aviso "Could not restart previously active service: $unit"
-done
-TOM_STOPPED_80_UNITS=()
+  local unit
+  for unit in "${TOM_STOPPED_80_UNITS[@]}"; do
+    systemctl start "$unit" >/dev/null 2>&1 || ui_aviso "Could not restart previously active service: $unit"
+  done
+  TOM_STOPPED_80_UNITS=()
 }
 ips_del_dominio() { dig +short A "$1" @1.1.1.1 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
 par_cert_coincide() {
@@ -520,6 +546,7 @@ ui_ok "Domain verified."
 if ! liberar_puerto_80; then
 ui_error "Port 80 is still in use; certbot --standalone cannot validate the domain."
 ui_error "Check with: ss -lntp | grep ':80'"
+restaurar_servicios_80
 exit 1
 fi
 solicitar_certificado_le() {
