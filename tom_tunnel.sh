@@ -425,25 +425,64 @@ command -v openssl >/dev/null 2>&1 || faltantes+=(openssl)
 [ "${#faltantes[@]}" -gt 0 ] && apt-get install "${APT_OPC[@]}" -qq "${faltantes[@]}" > /dev/null 2>&1
 return 0
 }
-liberar_puerto_80() {
-local s
-for s in haproxy nginx xray sslh apache2 lighttpd caddy; do
-systemctl stop "$s" 2>/dev/null || true
-done
-for s in $(systemctl list-units --no-legend --state=running 'ws-proxy@*.service' 2>/dev/null | awk '{print $1}'); do
-systemctl stop "$s" 2>/dev/null || true
-done
-sleep 1
-if command -v ss >/dev/null 2>&1 && ss -lntH 2>/dev/null | awk '{print $4}' | grep -qE '(^|[.:])80$'; then
-return 1
+# Services that were active before the HTTP-01 challenge are restored afterwards.
+TOM_STOPPED_80_UNITS=()
+tom_stop_80_unit() {
+local unit="$1"
+if systemctl is-active --quiet "$unit" 2>/dev/null; then
+  systemctl stop "$unit" >/dev/null 2>&1 || true
+  TOM_STOPPED_80_UNITS+=("$unit")
 fi
+}
+tom_port_80_listeners() {
+command -v ss >/dev/null 2>&1 || return 2
+ss -H -lntp 'sport = :80' 2>/dev/null
+}
+liberar_puerto_80() {
+local unit pid status first_line owner found=0
+TOM_STOPPED_80_UNITS=()
+# Stop common web/proxy services only when they are currently active.
+for unit in haproxy nginx xray sslh apache2 apache httpd lighttpd caddy openresty lsws h2o; do
+  tom_stop_80_unit "$unit"
+done
+while IFS= read -r unit; do
+  [ -n "$unit" ] && tom_stop_80_unit "$unit"
+done < <(systemctl list-units --no-legend --state=running 'ws-proxy@*.service' 2>/dev/null | awk '{print $1}')
+sleep 1
+# If another systemd service owns port 80, stop that exact service, not every process.
+if command -v ss >/dev/null 2>&1; then
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    status="$(systemctl status "$pid" --no-pager --full 2>/dev/null || true)"
+    first_line="$(printf '%s\n' "$status" | head -n 1)"
+    owner="$(printf '%s\n' "$first_line" | sed -nE 's/^[^[:alnum:]]*([A-Za-z0-9_.@:-]+\.service).*/\1/p')"
+    case "$owner" in
+      nginx.service|apache2.service|apache.service|httpd.service|lighttpd.service|caddy.service|haproxy.service|openresty.service|lsws.service|h2o.service|sslh.service|xray.service|ws-proxy@*.service)
+        tom_stop_80_unit "$owner"
+        ;;
+    esac
+  done < <(tom_port_80_listeners | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
+fi
+sleep 1
+if ! command -v ss >/dev/null 2>&1; then
+  ui_error "The 'ss' command is unavailable; cannot verify whether TCP port 80 is free."
+  return 1
+fi
+if tom_port_80_listeners | grep -q .; then
+  ui_error "TCP port 80 is still occupied. Current listener details:"
+  tom_port_80_listeners | while IFS= read -r line; do ui_error "$line"; done
+  ui_info "Stop the remaining process/service shown above, then run the installer again."
+  return 1
+fi
+ui_ok "TCP port 80 is available for the Let's Encrypt challenge."
 return 0
 }
 restaurar_servicios_80() {
-local s
-for s in xray haproxy nginx; do
-systemctl start "$s" 2>/dev/null || true
+local unit
+for unit in "${TOM_STOPPED_80_UNITS[@]}"; do
+  systemctl start "$unit" >/dev/null 2>&1 || ui_aviso "Could not restart previously active service: $unit"
 done
+TOM_STOPPED_80_UNITS=()
 }
 ips_del_dominio() { dig +short A "$1" @1.1.1.1 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
 par_cert_coincide() {
@@ -477,7 +516,7 @@ ui_error "This server IP address is $SERVER_IP."
 ui_aviso "If you use Cloudflare, set the record to 'DNS only' (grey cloud) and try again."
 exit 1
 fi
-ui_ok "Domain verificado."
+ui_ok "Domain verified."
 if ! liberar_puerto_80; then
 ui_error "Port 80 is still in use; certbot --standalone cannot validate the domain."
 ui_error "Check with: ss -lntp | grep ':80'"
@@ -489,12 +528,13 @@ certbot certonly --standalone --preferred-challenges http --non-interactive --ag
 certbot certonly --standalone --preferred-challenges http --non-interactive --agree-tos \
 --keep-until-expiring --cert-name "$DOMAIN" -d "$DOMAIN" --register-unsafely-without-email >> "$LOG_INSTALACION" 2>&1
 }
-if ! step "Solicitando certificado SSL (Let's Encrypt)..." solicitar_certificado_le; then
+if ! step "Requesting SSL certificate (Let's Encrypt)..." solicitar_certificado_le; then
 ui_error "Could not issue the Let's Encrypt certificate for $DOMAIN."
-ui_error "Detalles en $LOG_INSTALACION y /var/log/letsencrypt/letsencrypt.log"
+ui_error "Details: $LOG_INSTALACION and /var/log/letsencrypt/letsencrypt.log"
 restaurar_servicios_80
 exit 1
 fi
+restaurar_servicios_80
 CERT_PATH="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
 KEY_PATH="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
 if [ ! -s "$CERT_PATH" ] || [ ! -s "$KEY_PATH" ]; then
@@ -3641,21 +3681,21 @@ echo -e "  Fix the A record (in Cloudflare, use 'DNS only'). No changes were mad
 rm -rf "$BK_CERT" 2>/dev/null
 pause_return; return
 fi
-echo -e "${GREEN}Domain verified. Releasing port 80...${NC}"
+echo -e "${GREEN}Domain verified. Releasing TCP port 80...${NC}"
 command -v certbot >/dev/null 2>&1 || apt-get install -y certbot >/dev/null 2>&1
-systemctl stop haproxy nginx xray sslh 2>/dev/null || true
-sleep 1
-if ss -lntH 2>/dev/null | awk '{print $4}' | grep -qE '(^|[.:])80$'; then
-echo -e "\n${RED}✗ Port 80 is still in use. Check: ss -lntp | grep ':80'${NC}"
-restaurar_cert_anterior
-pause_return; return
+if ! liberar_puerto_80; then
+  restaurar_servicios_80
+  echo -e "\n${RED}Port 80 could not be released. Review the listener details above, then retry.${NC}"
+  restaurar_cert_anterior
+  pause_return; return
 fi
-echo -e "${GREEN}Solicitando certificado Let's Encrypt...${NC}"
+echo -e "${GREEN}Requesting Let's Encrypt certificate...${NC}"
 if ! certbot certonly --standalone --preferred-challenges http --non-interactive --agree-tos \
 --keep-until-expiring --cert-name "$new_dom" -d "$new_dom" --email "admin@${new_dom}" >/dev/null 2>&1; then
 if ! certbot certonly --standalone --preferred-challenges http --non-interactive --agree-tos \
 --keep-until-expiring --cert-name "$new_dom" -d "$new_dom" --register-unsafely-without-email >/dev/null 2>&1; then
 echo -e "\n${RED}✗ Certificate issuance failed. Check /var/log/letsencrypt/letsencrypt.log${NC}"
+restaurar_servicios_80
 restaurar_cert_anterior
 pause_return; return
 fi
@@ -3665,6 +3705,7 @@ echo -e "\n${RED}✗ Issued certificate not found. Check: certbot certificates${
 restaurar_cert_anterior
 pause_return; return
 fi
+restaurar_servicios_80
 cp -L "/etc/letsencrypt/live/${new_dom}/fullchain.pem" /etc/xray/xray.crt
 cp -L "/etc/letsencrypt/live/${new_dom}/privkey.pem" /etc/xray/xray.key
 echo "letsencrypt" > /etc/xray/cert_type
